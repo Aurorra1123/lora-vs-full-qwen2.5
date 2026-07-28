@@ -1,0 +1,286 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+\usetheme{default}
+\usecolortheme{seahorse}
+% Override seahorse's lavender palette with a navy-blue accent (keeps the clean light layout).
+\definecolor{themeblue}{HTML}{1F4E79}
+\definecolor{themebluelight}{HTML}{D6E4F0}
+\setbeamercolor{structure}{fg=themeblue}
+\setbeamercolor{palette primary}{fg=white,bg=themeblue}
+\setbeamercolor{palette secondary}{fg=white,bg=themeblue}
+\setbeamercolor{palette tertiary}{fg=white,bg=themeblue}
+\setbeamercolor{titlelike}{fg=themeblue,bg=themebluelight}
+\setbeamercolor{frametitle}{fg=themeblue,bg=themebluelight}
+\setbeamercolor{block title}{fg=white,bg=themeblue}
+\setbeamercolor{block body}{bg=themebluelight!40}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}[frame number]
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\definecolor{lora}{HTML}{2166AC}
+\definecolor{full}{HTML}{B2182B}
+\newcommand{\lo}[1]{\textcolor{lora}{\textbf{#1}}}
+\newcommand{\fu}[1]{\textcolor{full}{\textbf{#1}}}
+\setbeamerfont{frametitle}{size=\large,series=\bfseries}
+\setbeamertemplate{itemize items}[circle]
+% Speaker tags removed for the shareable, stand-alone presentation build.
+% (Who-presents-what is recorded in presentation-script.md instead.)
+\newcommand{\speaker}[1]{}
+
+\title{\textbf{LoRA vs.\ Full Fine-Tuning on a 16\,GB GPU}}
+\subtitle{Qwen2.5-0.5B on OpenAssistant OASST1 --- a memory, storage \& throughput study}
+\author{Keyu Hu \and Jianhao Ruan}
+\institute{ML Systems (Summer 2026) --- Archetype 2.3 (LoRA)}
+\date{Lecture 13}
+
+\begin{document}
+
+\begin{frame}\titlepage
+\end{frame}
+
+% ---------------------------------------------------------------- 1 problem
+\begin{frame}{The problem and the pipeline}
+\speaker{Keyu}
+\textbf{Systems question:} on a single \textbf{16\,GB T4-class GPU}, how much \emph{memory} and \emph{storage} does LoRA save vs.\ full fine-tuning --- and how do \emph{rank} and \emph{sequence length} move peak memory, throughput, adapter size, and quality?
+\vspace{4pt}
+\begin{block}{End-to-end slice}
+\centering
+\textbf{OASST1} $\rightarrow$ reconstruct 8{,}956 chat threads (assistant-only loss mask)\\
+$\rightarrow$ \textbf{Qwen2.5-0.5B} + LoRA / full FT $\rightarrow$ \textbf{measure} peak mem, tok/s, adapter size, val loss
+\end{block}
+\vspace{2pt}
+\begin{itemize}
+\item We \emph{emulate} the cap: hard cap the process to 16\,GiB (\texttt{set\_per\_process\_memory\_fraction}). Over-budget $\Rightarrow$ \textbf{real OOM} = "exceeded our 16\,GiB cap."
+\end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------- 2 decisions
+\begin{frame}{The systems decisions (what shaped the design)}
+\speaker{Keyu}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\textbf{1. Custom PyTorch loop, not a trainer}\par\smallskip
+{\small So we can measure peak memory + per-step time \emph{cleanly} (CUDA events, warm-up excluded, median of 290 steps).}
+\medskip\par
+\textbf{2. Identical harness for both methods}\par\smallskip
+{\small Same bf16 + AdamW + data + 16\,GB cap $\Rightarrow$ the LoRA-vs-full delta is the \emph{only} thing that changes.}
+\column{0.5\textwidth}
+\textbf{3. Isolate one knob at a time}\par\smallskip
+{\small rank $\in\{4,8,16,32\}$, seq $\in\{512,1024\}$, batch $\in\{1,2,4,8\}$ --- 27 runs, one GPU each.}
+\medskip\par
+\textbf{What we traded away}\par\smallskip
+{\small Absolute throughput (it's an A800, not a T4) --- so we report throughput only as \emph{relative} LoRA-vs-full deltas, timed in one session on an idle GPU.}
+\end{columns}
+\vspace{6pt}
+\begin{alertblock}{The hypothesis we set out to test}
+LoRA's persistent-state (optimizer) saving is $\sim$fixed; its peak-memory advantage \emph{shrinks} as activation memory grows.
+\end{alertblock}
+\end{frame}
+
+% ---------------------------------------------------------------- 3 headline
+\begin{frame}{Headline result --- LoRA $r{=}8$ vs.\ full FT (seq 512, batch 4)}
+\speaker{Keyu}
+\centering
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Metric} & \lo{LoRA $r{=}8$} & \fu{Full FT} & \textbf{LoRA} \\
+\midrule
+Trainable params & 4.4\,M (0.88\%) & 494\,M & \textbf{112$\times$ fewer} \\
+Optimizer state (AdamW) & 0.05\,GB & 1.87\,GB & \textbf{$-$1.82\,GB (38$\times$)} \\
+Peak GPU memory & 8.99\,GB & 9.69\,GB & $-$0.70\,GB \\
+Throughput & 15.3k tok/s & 20.9k tok/s & $-$27\% (slower!) \\
+\textbf{Stored artifact} & \textbf{16.8\,MB} & 0.92\,GB & \textbf{56$\times$ smaller} \\
+Val loss (from 1.698) & 1.598 & 1.580 & close, not equal \\
+\bottomrule
+\end{tabular}
+\vspace{8pt}
+
+\begin{itemize}
+\item \textbf{One number:} a rank-8 adapter is \textbf{56$\times$ smaller} than a full checkpoint --- serve 100 fine-tunes in 0.92\,GB\,+\,100$\times$17\,MB, not 100$\times$0.92\,GB.
+\item Quality is \emph{close but not equal}: a small seed-stable loss gap plus a clear behavioral difference (EOS 0\% vs 54\%); the win is memory and storage, \textbf{not speed}.
+\end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------- 4 fixed offset
+\begin{frame}{Why the peak-memory gap shrinks --- fixed saving, growing activations}
+\speaker{Keyu}
+\begin{columns}[T]
+\column{0.54\textwidth}
+\includegraphics[width=\linewidth]{../results/plots/fig3_batch_frontier.png}
+\column{0.46\textwidth}
+\vspace{2pt}
+\textbf{Each bar splits peak into two parts:} the \emph{fixed} slab (weights\,+\,optimizer, light) and \emph{activations+logits} (dark).
+\vspace{2pt}
+\begin{itemize}
+\item The \textbf{fixed slab} is where LoRA wins: a \lo{constant $-$1.82\,GiB} vs \fu{full}, the same at batch 1/2/4.
+\item The \textbf{dark slab is identical} for both and \emph{grows with batch} --- it dominates the peak.
+\end{itemize}
+\vspace{4pt}
+So the \textbf{peak} gap shrinks (1.82$\to$1.24$\to$\textbf{0.70}) even though the saving never changes: peak is \textbf{activation-bound}, and LoRA only removes the fixed term.
+\vspace{4pt}
+Full FT is \emph{faster} (right): LoRA adds adapter matmuls \emph{and} still backprops the frozen base.
+\end{columns}
+\end{frame}
+
+% ---------------------------------------------------------------- 4b precision regime
+\begin{frame}{The precision regime decides the win --- bf16 vs.\ fp32-master}
+\speaker{Jianhao}
+Our headline numbers train in \textbf{pure bf16}. But the recipe practitioners
+actually use for full FT is \textbf{fp32-master mixed precision}: fp32 master
+weights \emph{and} fp32 Adam moments. We re-measured full FT under that recipe.
+\vspace{4pt}
+\begin{columns}[T]
+\column{0.52\textwidth}
+\centering
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{seq512, batch4} & \textbf{bf16} & \fu{fp32-master} \\
+\midrule
+Full-FT peak memory & 9.69\,GB & \fu{13.79\,GB} \\
+Full-vs-LoRA peak ratio & 1.08$\times$ & \fu{1.71$\times$} \\
+Optimizer-state ratio & 38$\times$ & \fu{76$\times$} \\
+\bottomrule
+\end{tabular}
+\column{0.48\textwidth}
+\begin{itemize}
+\item LoRA $r{=}8$ is \emph{unchanged} (adapter Adam is tiny either way); only full FT inflates.
+\item The fixed offset roughly \textbf{doubles} (optimizer-state gap 38$\times\to$76$\times$).
+\item The peak gap goes from a rounding error (1.08$\times$) to a \textbf{decisive 1.71$\times$}.
+\end{itemize}
+\end{columns}
+\vspace{4pt}
+\begin{alertblock}{Takeaway}
+LoRA's memory advantage is \textbf{not a single number --- it depends on the precision regime}, and it is far larger under the fp32-master recipe practitioners actually run. Our bf16 headline is a conservative \emph{lower bound}.
+\end{alertblock}
+\end{frame}
+
+% ---------------------------------------------------------------- 5 the wall
+\begin{frame}{Where the 16\,GiB cap breaks --- the 152k-vocab logits, not the parameters}
+\speaker{Jianhao}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\includegraphics[width=\linewidth,height=0.42\textheight,keepaspectratio]{../results/plots/fig2_mem_decomposition.png}
+\column{0.5\textwidth}
+\includegraphics[width=\linewidth,height=0.42\textheight,keepaspectratio]{../results/plots/fig5_t4_feasibility.png}
+\end{columns}
+\vspace{2pt}
+{\small
+\begin{itemize}
+\item At batch 4 the \textbf{activation+logits} term is \textbf{8.0\,GB} of LoRA's 9.0\,GB peak --- dwarfs the 0.9\,GB model and the optimizer gap.
+\item \textbf{Both methods OOM at seq 1024/batch 4 and at seq 512/batch 8.} The reason is cross-entropy: it upcasts the logits to fp32, and that single copy is \textbf{2.32\,GiB} (4.64\,GiB at s1024/b8). Sitting on top of everything else, it is what pushes both methods past the cap.
+\item In every configuration that fits, LoRA stays 0.7--1.8\,GB below full --- enough to climb one more rung on the batch/length ladder, but the shape of the memory curve is unchanged.
+\end{itemize}}
+\end{frame}
+
+% ---------------------------------------------------------------- 6 quality
+\begin{frame}{Rank sweep --- where quality saturates (and breaks)}
+\speaker{Jianhao}
+\begin{columns}[T]
+\column{0.62\textwidth}
+\includegraphics[width=\linewidth]{../results/plots/fig1_rank_tradeoff.png}
+\column{0.38\textwidth}
+\vspace{10pt}
+\begin{itemize}
+\item Adapter size \textbf{linear in rank} (8$\to$67\,MB).
+\item Peak mem \& tok/s \textbf{flat in rank}.
+\item Val loss rises \textbf{monotonically but mildly} with rank (1.596$\to$1.622 for $r{=}4\to32$, s512) --- the "intrinsic rank" sweet spot is \textbf{$r{=}4$--$8$}.
+\item Extra capacity buys nothing at this scale (LR/$\alpha$ not retuned per rank).
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% ---------------------------------------------------------------- 6b extensions
+\begin{frame}{Two extensions that close the loop}
+\speaker{Jianhao}
+\begin{columns}[T]
+\column{0.52\textwidth}
+\textbf{Gradient checkpointing moves the wall}\par\smallskip
+{\small It recomputes activations in the backward pass to free activation memory --- the one term LoRA can't remove.}
+\smallskip\par\centering
+{\small\begin{tabular}{@{}lcc@{}}
+\toprule
+seq/batch & peak off$\to$on & tok/s \\
+\midrule
+\lo{LoRA} s512/b4  & 8.99$\to$\textbf{5.14} & $-45\%$ \\
+\lo{LoRA} s1024/b4 & \textbf{OOM$\to$9.29}  & fits \\
+\fu{Full} s1024/b4 & \textbf{OOM$\to$11.10} & fits \\
+\bottomrule
+\end{tabular}}\par\smallskip
+{\small GiB peak. It cuts exactly the activation term LoRA leaves on the table, so both OOM cells now fit --- at about a 45\% throughput cost.}
+\column{0.48\textwidth}
+\textbf{Serving: merge before you deploy}\par\smallskip
+{\small Single-stream decode, median ms/token (1{,}664 tokens):}
+\smallskip\par\centering
+{\small\begin{tabular}{@{}lcc@{}}
+\toprule
+variant & ms/tok & $\Delta$ \\
+\midrule
+base     & 18.0 & --- \\
+unmerged & 38.3 & \textbf{+113\%} \\
+merged ($W_0{+}BA$)  & 18.1 & \textbf{+0.3\%} \\
+\bottomrule
+\end{tabular}}\par\smallskip
+{\small Unmerged, the adapter nearly doubles per-token latency (+113\%); merged into the weights ($W_0{+}BA$) it adds almost nothing --- confirming the LoRA paper's zero-added-latency claim.}
+\end{columns}
+\vspace{2pt}
+\begin{block}{Reliability}
+{\small We reran the headline config on 3 seeds: val loss varies by $\le$0.0015 --- one-eleventh of the LoRA-vs-full gap, so that gap is real, not noise --- and peak memory was identical across seeds.}
+\end{block}
+\end{frame}
+
+% ---------------------------------------------------------------- 7 takeaways
+\begin{frame}{Evaluation summary \& honest limitations}
+\speaker{Jianhao}
+\textbf{Baseline} = full fine-tuning under the \emph{identical} harness $\Rightarrow$ the delta is methodology-robust. (Task-quality eval --- eos/length/distinct-2 on held-out OASST1 --- in backup.)
+\vspace{4pt}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\textbf{What LoRA buys under a 16\,GiB cap:}
+{\small
+\begin{itemize}
+\item \textbf{56$\times$} smaller artifact (16.8\,MB)
+\item \textbf{$-$1.82\,GB} fixed optimizer state (38$\times$)
+\item Close-but-not-equal val loss (seed-stable gap)
+\item Zero serving cost \emph{after merging}
+\item Fits a rung further up batch/seq
+\end{itemize}}
+\column{0.5\textwidth}
+\textbf{What it does \emph{not} buy:}
+{\small
+\begin{itemize}
+\item Not training speed ($-$27\% tok/s here)
+\item Not activation/logits memory (the real wall --- grad ckpt does that)
+\item Not stop-behaviour at 300 steps (0\% eos)
+\item Not serving speed \emph{unmerged} (+113\%)
+\end{itemize}}
+\end{columns}
+\vspace{3pt}
+\begin{block}{Limitations we state}
+{\small bf16 optimizer state (our saving is a \emph{lower bound} vs.\ 16\,B/param fp32-master, where LoRA saves 6.4\,GB) $\cdot$ 300 steps measures systems cost, under-trains behaviour (LoRA stop rate 0\%) $\cdot$ throughput is A800-relative $\cdot$ LR/$\alpha$ not retuned per rank.}
+\end{block}
+\end{frame}
+
+% ================================================================ backup
+\appendix
+\begin{frame}{Backup: memory anatomy \& the T4 emulation}
+\small
+\textbf{Q1 --- How do we make the A800 behave like a 16\,GB T4?}\par
+One line at the start of every run --- \texttt{set\_per\_process\_memory\_fraction(16/80)} --- caps the process at 16\,GiB, so any over-budget allocation raises a \emph{real} OOM, the same failure a physical 16\,GB card hits. We emulate \emph{capacity} faithfully; compute and bandwidth are still the A800's, so throughput is reported only as a LoRA-vs-full \emph{relative} delta.
+\medskip\par
+\textbf{Q2 --- What fills the memory, and what can LoRA remove?}\par
+Peak memory is a \emph{fixed slab} (weights\,+\,optimizer state) plus an \emph{activation+logits slab}. LoRA removes only the optimizer state in the fixed slab ($-$1.82\,GB, batch-independent). It does \emph{not} touch the activation+logits slab --- 8 of LoRA's 9\,GB peak, growing with batch and sequence length --- which is exactly what gradient checkpointing attacks instead.
+\medskip\par
+\textbf{Q5 --- Where does that 2.32\,GiB logits allocation (slide 7) come from?}\par
+Cross-entropy upcasts the logits to fp32 for a numerically stable softmax. The logits tensor is batch\,$\times$\,seq\,$\times$\,152k-vocab, so at b4/s1024 that fp32 copy alone is $4{\times}1024{\times}151{,}936{\times}4$\,B $=$ 2.32\,GiB --- allocated on top of everything else, so it (not the parameters) is what tips both methods over the cap.
+\end{frame}
+
+\begin{frame}{Backup: why LoRA is slower and holds more activation memory}
+\small
+\textbf{Q3 --- Why doesn't LoRA raise throughput --- why is it \emph{slower} ($-$27\%)?}\par
+LoRA saves parameters and optimizer memory, not compute. The forward and backward passes still run the entire frozen base --- LoRA even backprops \emph{through} it to reach the adapters --- and then add the extra $BA$ matmuls on top. Those adapter matmuls are tiny in FLOPs but cost extra kernel launches, so per-step time goes \emph{up}, not down. The large base GEMMs dominate either way, so there is no speed to be won.
+\medskip\par
+\textbf{Q4 --- Why is LoRA's activation memory \emph{higher} than full FT's?}\par
+To reach the adapters, LoRA has to backprop through the frozen base, so it must retain the \emph{same} base activations full FT does --- freezing weights saves optimizer state, not activations. On top of that it also stores the adapters' own intermediate activations (the $A$ and $BA$ outputs). Same base graph plus extra adapter tensors $\Rightarrow$ its activation slab is $\sim$1\,GB larger, which is why its peak sits only 0.7\,GB below full even though the fixed saving is 1.82\,GB.
+\end{frame}
+
+\end{document}

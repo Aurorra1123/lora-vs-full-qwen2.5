@@ -1,0 +1,5 @@
+tag,method,lora_rank,amp,status,model_mem_gb,optimizer_state_gb,activation_transient_gb,peak_mem_alloc_gb,peak_mem_reserved_gb,adapter_bytes,checkpoint_bytes
+full_amp_s512,full,8,bf16,ok,1.841,3.71,8.243,13.794,14.727,,1976164917
+lora_r16_amp_s512,lora,16,bf16,ok,0.961,0.081,7.085,8.127,9.992,35243483,
+lora_r4_amp_s512,lora,4,bf16,ok,0.936,0.032,7.065,8.033,9.883,8847969,
+lora_r8_amp_s512,lora,8,bf16,ok,0.944,0.049,7.071,8.064,9.906,17646514,

@@ -1,0 +1,32 @@
+{
+  "status": "OOM",
+  "config": {
+    "method": "full",
+    "lora_rank": 8,
+    "lora_alpha": -1,
+    "lora_dropout": 0.0,
+    "seq_len": 1024,
+    "batch_size": 8,
+    "grad_accum": 1,
+    "max_steps": 300,
+    "warmup_measure": 10,
+    "lr": 1e-05,
+    "dtype": "bf16",
+    "mem_cap_gb": 16.0,
+    "grad_checkpoint": false,
+    "val_batches": 500,
+    "save_ckpt": false,
+    "tag": "C_full_s1024_b8",
+    "seed": 42
+  },
+  "gpu_name": "NVIDIA A800-SXM4-80GB",
+  "gpu_total_gb": 79.25,
+  "mem_cap_gb": 16.0,
+  "mem_cap_fraction": 0.20188341553124703,
+  "total_params": 494032768,
+  "trainable_params": 494032768,
+  "trainable_pct": 100.0,
+  "model_mem_gb": 0.928,
+  "error": "CUDA out of memory. Tried to allocate 4.64 GiB. GPU 0 has a total capacity of 79.25 GiB of which 66.14 GiB is free. Including non-PyTorch memory, this process has 13.10 GiB memory in use. 16.00 GiB allowed; Of the allocated memory 10.22 GiB is allocated by PyTorch, and 2.38 GiB is reserved by PyTorc",
+  "peak_mem_reserved_gb": 12.93
+}

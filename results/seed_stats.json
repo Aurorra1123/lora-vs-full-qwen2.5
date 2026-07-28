@@ -1,0 +1,24 @@
+{
+  "lora_r8": {
+    "n_seeds": 3,
+    "val_loss_mean": 1.5978,
+    "val_loss_std": 0.0005,
+    "tokens_per_s_mean": 14829.7,
+    "tokens_per_s_std": 453.4,
+    "peak_mem_range_gb": [
+      8.988,
+      8.988
+    ]
+  },
+  "full": {
+    "n_seeds": 3,
+    "val_loss_mean": 1.5808,
+    "val_loss_std": 0.0015,
+    "tokens_per_s_mean": 20798.4,
+    "tokens_per_s_std": 168.6,
+    "peak_mem_range_gb": [
+      9.689,
+      9.689
+    ]
+  }
+}

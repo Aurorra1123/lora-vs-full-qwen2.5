@@ -1,0 +1,40 @@
+{
+  "n_prompts": 24,
+  "decoding": {
+    "strategy": "greedy",
+    "max_new_tokens": 256,
+    "eos_token_ids": [
+      151643,
+      151645
+    ]
+  },
+  "models": {
+    "base": {
+      "source": "/root/hky/ML/lora-slice/assets/Qwen2.5-0.5B",
+      "val_loss": 1.69778,
+      "val_ppl": 5.462,
+      "eos_rate": 0.083,
+      "mean_gen_tokens": 245.4,
+      "median_gen_tokens": 256,
+      "distinct2": 0.524
+    },
+    "lora_r8": {
+      "source": "/root/hky/ML/lora-slice/results/runs/A_lora_r8_s512",
+      "val_loss": 1.59841,
+      "val_ppl": 4.945,
+      "eos_rate": 0.0,
+      "mean_gen_tokens": 256.0,
+      "median_gen_tokens": 256,
+      "distinct2": 0.532
+    },
+    "full_ft": {
+      "source": "/root/hky/ML/lora-slice/results/runs/A_full_s512/full_ckpt",
+      "val_loss": 1.58028,
+      "val_ppl": 4.856,
+      "eos_rate": 0.542,
+      "mean_gen_tokens": 180.3,
+      "median_gen_tokens": 182,
+      "distinct2": 0.738
+    }
+  }
+}

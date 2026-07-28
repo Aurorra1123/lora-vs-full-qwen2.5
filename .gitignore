@@ -1,0 +1,21 @@
+# Datasets and model weights are referenced, not committed (see README §3).
+assets/
+data/
+# Keep results (metrics + plots) but drop bulky saved checkpoints/adapters.
+results/runs/
+results/logs/
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.toc
+*.nav
+*.snm
+*.synctex.gz
+__pycache__/
+*.pyc
+_envclone.log
+
+# local symlinks to model/data (not for publish)
+/assets
+/data

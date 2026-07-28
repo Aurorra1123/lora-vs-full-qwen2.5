@@ -1,0 +1,34 @@
+{
+  "config": {
+    "adapter_dir": "/root/hky/ML/lora-slice/results/runs/A_lora_r8_s512",
+    "n_prompts": 16,
+    "gen_tokens": 128,
+    "warmup_gens": 3,
+    "max_prompt_tokens": 256,
+    "seed": 42
+  },
+  "gpu": "NVIDIA A800-SXM4-80GB",
+  "note": "single-stream greedy decode with KV cache; absolute ms is A800-specific, the base/unmerged/merged *relative* comparison is the result",
+  "models": {
+    "base": {
+      "median_ms_per_token": 18.009,
+      "p95_ms_per_token": 20.915,
+      "timed_tokens": 1664,
+      "peak_mem_alloc_gb": 1.001
+    },
+    "lora_unmerged": {
+      "median_ms_per_token": 38.347,
+      "p95_ms_per_token": 41.375,
+      "timed_tokens": 1664,
+      "peak_mem_alloc_gb": 1.018,
+      "overhead_vs_base_pct": 112.9
+    },
+    "lora_merged": {
+      "median_ms_per_token": 18.06,
+      "p95_ms_per_token": 22.573,
+      "timed_tokens": 1664,
+      "peak_mem_alloc_gb": 1.001,
+      "overhead_vs_base_pct": 0.3
+    }
+  }
+}

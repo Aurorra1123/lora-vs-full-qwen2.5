@@ -1,0 +1,516 @@
+\documentclass{article}
+
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{subfigure}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{hyperref}
+
+\newcommand{\theHalgorithm}{\arabic{algorithm}}
+
+% Course project (not a published paper): show author names but suppress the
+% PMLR/proceedings/copyright "appearing in" footer.
+\usepackage[preprint]{icml2025}
+
+% Belt-and-suspenders: strip the proceedings/copyright/correspondence footnote
+% entirely and keep only the equal-contribution note + a plain course affiliation.
+\makeatletter
+\renewcommand{\Notice@String}{}
+\renewcommand{\printAffiliationsAndNotice}[1]{%
+  {\let\thefootnote\relax\footnotetext{\hspace*{-\footnotesep}#1\\%
+  ML Systems (Summer 2026) course project, Archetype 2.3 (LoRA).}}%
+}
+\makeatother
+
+% Course-project PDF metadata (override the template's ICML proceedings metadata).
+\hypersetup{%
+  pdftitle={LoRA vs. Full Fine-tuning under a 16 GiB Memory Cap},
+  pdfsubject={ML Systems course project},
+  pdfauthor={Keyu Hu; Jianhao Ruan}}
+
+\icmltitlerunning{LoRA vs.\ Full Fine-tuning under a 16\,GiB cap}
+
+% GPU memory is reported in GiB throughout.
+\newcommand{\gb}[1]{\mbox{#1\,GiB}}
+
+\begin{document}
+
+\twocolumn[
+\icmltitle{LoRA vs.\ Full Fine-tuning under a 16\,GiB Memory Cap\\
+(Qwen2.5-0.5B, OASST1): A Memory, Storage, and Throughput Study}
+
+\icmlsetsymbol{equal}{*}
+
+\begin{icmlauthorlist}
+\icmlauthor{Keyu Hu}{eq}
+\icmlauthor{Jianhao Ruan}{eq}
+\end{icmlauthorlist}
+
+\icmlaffiliation{eq}{ML Systems (Summer 2026), Archetype 2.3 (LoRA)}
+
+\icmlkeywords{LoRA, fine-tuning, GPU memory, mixed precision, systems}
+
+\vskip 0.3in
+]
+
+\printAffiliationsAndNotice{\icmlEqualContribution}
+
+\begin{abstract}
+We build an end-to-end supervised fine-tuning slice for Qwen2.5-0.5B on
+OpenAssistant OASST1 and use it to measure, under a hard {\raise.17ex\hbox{$\scriptstyle\sim$}}16\,GiB
+memory cap (a T4-class capacity approximation enforced on an A800-80GB), how much
+GPU memory and disk storage LoRA saves over full
+fine-tuning, and how LoRA rank and sequence length move peak memory, throughput,
+adapter size, and validation quality.\footnote{Code \& full reproduction:
+\url{https://github.com/Aurorra1123/lora-vs-full-qwen2.5}} Every number is measured
+under the hard 16\,GiB per-process cap. We report a $56\times$ storage win, an
+approximately fixed persistent-state (optimizer) saving whose peak-memory benefit
+shrinks as batch/sequence grow, a 152k-vocab logits wall as the binding constraint,
+and---new in this version---a precision-regime analysis showing that LoRA's peak
+memory advantage grows from $1.08\times$ (pure bf16) to $1.71\times$ under the
+standard fp32-master mixed-precision recipe practitioners actually use.
+\end{abstract}
+
+% ============================================================ 1
+\section{Problem and system overview}
+We build a working end-to-end \emph{supervised fine-tuning} (SFT) slice for a small
+language model and use it to answer one systems question:
+\textbf{under our {\raise.17ex\hbox{$\scriptstyle\sim$}}16\,GiB memory cap (a T4-class capacity
+approximation on an A800-80GB), how much
+GPU memory and disk storage does LoRA save over full fine-tuning, and how do the
+LoRA \emph{rank} $r$ and the \emph{sequence length} move peak memory, training
+throughput, adapter size, and validation quality?}
+The pipeline runs data $\rightarrow$ training $\rightarrow$ measurement end to end:
+we reconstruct assistant-style conversations from \textbf{OpenAssistant OASST1}~\cite{oasst},
+tokenize with Qwen's chat template and assistant-only loss masking, fine-tune
+\textbf{Qwen2.5-0.5B}~\cite{qwen} (0.5\,B params, 24 layers, hidden 896, vocab 151{,}936) with a
+custom PyTorch~\cite{pytorch} training loop (LoRA~\cite{lora} via PEFT~\cite{peft},
+models via Transformers~\cite{transformers}), and record peak memory, tokens/sec, adapter/checkpoint
+size, and validation loss for every configuration. The headline result is the
+\textbf{LoRA-vs-full memory/storage gap} plus a \textbf{rank\,$\times$\,sequence-length
+trade-off} across four measured axes (Fig.~\ref{fig:tradeoff}). Everything real is
+stated as such in \S3; nothing here is stubbed.
+
+% ============================================================ 2
+\section{Design}
+\textbf{Why this model, dataset, and budget.} A 16\,GiB budget (T4-class capacity) is our
+reference, so we sized the model to fit with headroom. The back-of-envelope: bf16 weights cost
+$0.5\text{B}\times2\text{B}\approx\gb{1.0}$; full-FT \emph{persistent} state (weights +
+gradients + AdamW moments) is $0.5\text{B}\times8\text{B}\approx\gb{3.7}$ in pure bf16,
+or ${\approx}\gb{7.4}$ under the standard fp32-master mixed-precision recipe
+($16$ B/param). Both fit 16\,GiB, so a 0.5\,B model leaves room to actually \emph{observe}
+the LoRA vs.\ full gap rather than OOM immediately---that sizing argument is why we
+picked 0.5\,B over a 1\,B+ model. OASST1 is the archetype's suggested corpus; after
+filtering to reviewed English messages and keeping best-ranked assistant turns we obtain
+\textbf{8{,}956} training and \textbf{473} validation threads. The templated token
+lengths (p50\,=\,335, p90\,=\,723, p95\,=\,904) justify our two length points:
+\textbf{512} covers 75\% of examples and \textbf{1024} covers 97\%.
+
+\textbf{Key trade-offs and why.} (i) \emph{LoRA vs.\ full}---LoRA~\cite{lora} freezes $W_0$ and
+trains only low-rank adapters $BA$, so it pays no gradient/optimizer memory on the
+494\,M base parameters (the optimizer-state line item ZeRO~\cite{zero} partitions across
+devices, LoRA simply shrinks); we predicted (and measured) that this \emph{persistent-state}
+saving is approximately fixed, whereas its peak-memory benefit shrinks as activation memory
+grows with batch/sequence. (ii) \emph{Rank $r\in\{4,8,16,32\}$}---
+higher rank means more adapter capacity and larger stored adapters, but the LoRA paper's
+``intrinsic rank'' hypothesis predicts diminishing quality returns; we test where the knee
+is. (iii) \emph{Sequence length $\{512,1024\}$}---longer context multiplies activation
+memory and the output-logits tensor, which we hypothesized (correctly) would be the
+\emph{binding constraint} under our cap at this scale, not the parameters. We hold everything else fixed
+(bf16, AdamW, adapter $\alpha{=}2r$, 300 steps, LoRA lr $2\!\times\!10^{-4}$ / full lr
+$1\!\times\!10^{-5}$) so each knob is isolated. We chose a custom training loop over a
+high-level trainer specifically to measure peak memory and per-step time cleanly.
+\emph{Precision-regime caveat.} Our main sweep uses pure bf16 optimizer state; this
+\emph{understates} full-FT's true cost, so the reported LoRA memory saving is an honest
+\textbf{lower bound}. \S4 (Result~8) adds the standard fp32-master regime and shows the gap
+is far larger under the recipe practitioners actually use.
+
+% ============================================================ 3
+\section{Implementation}
+\textbf{What is real.} All of it: real OASST1 data, real Qwen2.5-0.5B weights, real
+gradient updates, and real measurements. \textbf{What is stubbed:} nothing in the slice;
+the only deliberate scoping is that the full-fine-tune \emph{memory budget} is also given
+analytically (\S2) alongside the measured run, exactly as the archetype permits.
+
+\textbf{T4 emulation (the one thing to know).} We run on one NVIDIA A800-SXM4-80GB
+(torch 2.6.0 / CUDA 12.4 / Python 3.11; exact pins in \texttt{requirements.txt}) but install a
+\textbf{hard 16\,GiB per-process cap} via
+\texttt{torch.cuda.set\_per\_process\_memory\_fraction} (fraction $=16/79.25$, the
+device's reported total). A configuration that needs
+more than 16\,GiB raises a genuine CUDA out-of-memory error, which we record as
+``exceeded our 16\,GiB cap.'' This makes feasibility a real, falsifiable result. Absolute
+throughput reflects our card, not a T4, so we report throughput as \emph{relative}
+LoRA-vs-full deltas measured \emph{within one session on an idle GPU}, timed with
+\texttt{torch.cuda.Event} after a 10-step warm-up and reported as the median over
+290 steps. Peak memory is \texttt{max\_memory\_allocated}; we also decompose it into
+model / optimizer-state / activation-transient components by sampling the allocator at
+steady state (after dropping the last step's logits references, so the sample is exactly
+weights + AdamW moments; the measured full-FT moment state, 1.87\,GiB, matches the
+analytic $494\text{M}{\times}4$\,B$\,=1.84$\,GiB, Appendix~C). The README reproduces every
+headline number with one command per figure. \textbf{Code \& full reproduction:}
+\url{https://github.com/Aurorra1123/lora-vs-full-qwen2.5}.
+
+% ============================================================ 4
+\section{Evaluation}
+
+\begin{table}[t]
+\centering\small
+\caption{Headline comparison: LoRA ($r{=}8$) vs.\ full fine-tuning, sequence 512,
+batch 4, 300 steps, under the 16\,GiB cap. Val loss starts from a base of \textbf{1.698}.}
+\label{tab:headline}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Metric} & \textbf{LoRA} & \textbf{Full FT} & \textbf{LoRA adv.} \\
+\midrule
+Trainable params      & 4.40\,M & 494\,M & \textbf{112$\times$} \\
+Optim.\ state (AdamW) & \gb{0.05} & \gb{1.87} & \textbf{38$\times$} \\
+Peak GPU mem.\ (alloc.) & \gb{8.99} & \gb{9.69} & \gb{0.70} less \\
+Throughput            & 15.3\,k t/s & 20.9\,k t/s & $-27\%$ \\
+Stored artifact       & \textbf{16.8\,MB} & 942\,MB & \textbf{56$\times$} \\
+Validation loss       & 1.598 & 1.580 & $+0.018$ (not equal) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Result 1---storage is where LoRA wins outright ($56\times$).} A rank-8 adapter is
+16.8\,MB; the full checkpoint is 942\,MB (bf16 safetensors). Disk sizes are decimal MB/GB
+throughout, so the ratio is $942/16.8=56\times$. Adapters scale linearly with rank
+(8.4/16.8/33.6/67.2\,MB for $r{=}4/8/16/32$, Fig.~\ref{fig:storage}),
+so even $r{=}32$ is $14\times$ smaller than a checkpoint. Serving $N$ fine-tunes costs
+$942\text{MB} + N\!\times\!17\text{MB}$ instead of $N\!\times\!942$\,MB.
+
+\textbf{Result 2---LoRA's persistent-state (optimizer) saving is approximately fixed;
+its peak-memory advantage shrinks with batch.}
+The AdamW moment state is \gb{0.05} (LoRA) vs.\ \gb{1.87} (full): \textbf{38$\times$ less},
+a \gb{1.82} constant gap that is batch-independent (measured $1.82\pm0.01$ across batch
+1/2/4, Fig.~\ref{fig:frontier} dashed lines). This persistent-state saving is
+${\approx}1.8$\,GiB in bf16 and does not scale with batch. The \emph{total peak-memory}
+gap, however, shrinks as activation memory grows: the measured full-vs-LoRA-$r8$ peak gap
+is \gb{1.82} at batch 1, \gb{1.24} at batch 2, and \gb{0.70} at batch 4. Because peak
+memory is dominated by \emph{activations}, the fixed offset matters most when activations are
+small: at batch 1 (seq 512) LoRA peaks at \gb{3.0} vs.\ full \gb{4.8} (\textbf{38\% less}),
+but at batch 4 the peaks converge to \gb{8.99} vs.\ \gb{9.69}. The memory decomposition
+(Fig.~\ref{fig:decomp}) makes this concrete: at batch 4 the transient activation+logits
+term is $\sim$\gb{8}, dwarfing both the \gb{0.9} model and the optimizer gap.
+
+\textbf{Result 3---the wall under our cap is the 152k-vocab logits, not the parameters.} At
+sequence 1024, batch 4---and equally at sequence 512, batch 8---\emph{both} methods OOM
+under the cap (Fig.~\ref{fig:feas}); in each case the allocator failed trying to reserve
+\textbf{2.32\,GiB for the fp32 upcast of a single logits tensor} ($4{\times}1024$ or
+$8{\times}512$ ${\times}\,151{,}936$ floats, upcast inside cross-entropy, on top of the
+1.16\,GiB bf16 logits it copies). Dropping to
+batch 1 fits (LoRA \gb{5.0}, full \gb{6.3}). LoRA sits \gb{0.7}--\gb{1.8} below full in
+every cell that fits (the gap is largest at batch 1, where the fixed optimizer-state
+offset dominates)---enough to unlock one extra step up the batch/length ladder, but it
+does not change the fundamental activation-bound shape.
+
+\textbf{Result 4---quality: val loss is flat-to-slightly-worse with rank under this
+single-seed sweep.} All configs improve validation loss from 1.698; LoRA $r{=}8$ reaches
+1.598, close to full fine-tuning's 1.580 (Table~\ref{tab:headline})---a small,
+seed-stable gap of $+0.018$ (\S4 seed study), not equivalence. Under this
+\emph{fixed-LR, fixed-$\alpha$ ($\alpha{=}2r$), single-seed} sweep, val loss is
+flat-to-slightly-worse as rank rises
+(1.596/1.598/1.605/1.622 for $r{=}4/8/16/32$ at seq 512;
+1.568/1.575/1.590/1.613 at seq 1024)---qualitatively consistent with the
+low-intrinsic-rank hypothesis, though with a single seed and untuned LR/$\alpha$ we do not
+claim a sharp ``knee'' or that higher rank genuinely hurts.
+
+\textbf{Result 5---task quality: both adapted models behave like assistants; full FT
+learns to \emph{stop}.} Beyond loss, we ran the archetype's small task-quality evaluation
+(\texttt{src/eval\_quality.py}): greedy generations from base / LoRA $r{=}8$ / full FT on
+24 held-out OASST1 prompts with identical decoding (Table~\ref{tab:quality}). The base
+model almost never ends its turn (eos rate 8\%): it runs to the token budget and often
+drifts off-format or into repetition. Both adapted models produce coherent, on-topic
+assistant replies. The measurable behavioural gap: full FT emits \texttt{<|im\_end|>}
+within the 256-token budget on 54\% of prompts, while 300-step LoRA never does (0\%)---at
+equal validation loss, LoRA has not yet internalised the \emph{stop} behaviour, an honest
+quality cost of the 112$\times$ trainable-parameter reduction at this step budget.
+
+\begin{table}[t]
+\centering\small
+\caption{Task-quality evaluation: greedy decoding, max 256 new tokens, 24 held-out
+prompts. eos rate = fraction of replies emitting an end-of-turn token in budget;
+distinct-2 = unique word-bigram ratio (higher = less repetitive).}
+\label{tab:quality}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Model} & \textbf{Loss} & \textbf{Ppl} & \textbf{eos} & \textbf{Gen tok} & \textbf{Dist-2} \\
+\midrule
+Base    & 1.698 & 5.46 & 0.08 & 245 & 0.52 \\
+LoRA $r{=}8$ & 1.598 & 4.95 & 0.00 & 256 & 0.53 \\
+Full FT & 1.580 & 4.86 & \textbf{0.54} & 180 & \textbf{0.74} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Throughput, honestly---and what the Roofline suggests.} Full FT is $\sim$27\%
+\emph{faster} per token (Fig.~\ref{fig:frontier} right; seed-replicated, Table~\ref{tab:seeds}).
+A Roofline reading is qualitatively consistent with both curves: a training step at batch 4
+streams large GEMMs whose arithmetic intensity we expect to sit well above typical GPU
+ridge points, i.e.\ plausibly \emph{compute-bound} (we did not measure the exact
+arithmetic intensity)---consistent with throughput scaling near-linearly with batch
+(full FT 6.1k$\to$11.9k$\to$21.0k tok/s for batch 1$\to$2$\to$4) and is flat in rank.
+LoRA's deficit is not bandwidth: it adds thin $BA$ matmuls (extra kernel launches that do
+not saturate the SMs) and still backpropagates through the frozen base, so it pays
+overhead without removing compute. At batch 1 both methods run at $\sim$29\% of their
+batch-4 throughput---launch-latency-limited, which is also where LoRA's fixed memory
+offset buys the most.
+
+\textbf{Result 6---gradient checkpointing moves the wall (measured).} Since the binding
+constraint is activations, we tested the standard fix under the same cap: non-reentrant
+gradient checkpointing turns the seq-1024/batch-4 OOM cells into \emph{fitting} runs---LoRA
+9.29\,GiB, full FT 11.10\,GiB---at a throughput price (at seq 512/batch 4 the same flag cuts
+LoRA's peak $8.99\!\to\!5.14$\,GiB but costs 45\% of throughput). The trade is asymmetric by
+design: checkpointing discards activations and recomputes them in backward, so it attacks
+exactly the term LoRA cannot (\texttt{--grad\_checkpoint}; Appendix~B, Table~\ref{tab:allruns}).
+
+\textbf{Result 7---serving: merging makes LoRA free at inference, as the paper claims.}
+The archetype's optional serving extension (\texttt{src/eval\_serving.py}): single-stream
+greedy decode with KV cache, CUDA-event timed per token, median over 1{,}664 timed tokens.
+The \emph{unmerged} adapter costs \textbf{+113\%} latency per token (38.3 vs.\ 18.0
+ms/token)---the thin $BA$ matmuls roughly double the kernel count on the latency-critical
+path. After \texttt{merge\_and\_unload()} ($W_0{+}BA$ folded in place):
+\textbf{18.1 ms/token, +0.3\%}---statistically indistinguishable from base, with identical
+peak memory (1.00\,GiB). This measures, on our own artifact, the LoRA paper's
+zero-added-latency deployment claim---and quantifies the trap of serving unmerged.
+
+\textbf{Result 8---precision regime: LoRA's memory edge is far larger under fp32-master
+mixed precision.} Our main sweep (Results 1--7) trains in \emph{pure bf16} (optimizer
+states in bf16), which \emph{understates} full-FT's memory. We added the standard
+fp32-master mixed-precision recipe---fp32 master weights + fp32 AdamW state, forward under
+bf16 autocast for full FT; frozen bf16 base with an fp32 adapter + fp32 AdamW state for
+LoRA (\texttt{--amp bf16})---and re-measured at seq 512, batch 4 (Table~\ref{tab:amp}).
+fp32 masters double full-FT's optimizer state (\gb{1.87}$\to$\gb{3.71}) while LoRA's stays
+negligible (\gb{0.05}), so the optimizer-state ratio grows from $\mathbf{38\times}$ to
+$\mathbf{76\times}$. Full-FT peak rises \gb{9.69}$\to$\gb{13.79} (right at the 16\,GiB
+frontier, 14.73\,GiB reserved), while LoRA $r{=}8$ \emph{drops} to \gb{8.06}: the
+full-vs-LoRA peak ratio grows from $\mathbf{1.08\times}$ to $\mathbf{1.71\times}$, a
+5.7\,GiB headroom difference. The takeaway: LoRA's memory advantage depends strongly on the
+precision regime and is dramatic under the recipe real training uses---so the pure-bf16
+numbers above are a conservative lower bound.
+
+\begin{table}[t]
+\centering\small
+\caption{Precision-regime comparison (seq 512, batch 4). Pure bf16 (optimizer state in
+bf16) understates full-FT cost; fp32-master is the standard mixed-precision recipe. Peak =
+\texttt{max\_memory\_allocated} (GiB).}
+\label{tab:amp}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Regime} & \textbf{Full opt.} & \textbf{Full peak} & \textbf{LoRA peak} & \textbf{Peak ratio} \\
+\midrule
+Pure bf16    & 1.87 & 9.69  & 8.99 & 1.08$\times$ \\
+fp32-master  & 3.71 & 13.79 & 8.06 & \textbf{1.71$\times$} \\
+\midrule
+\multicolumn{5}{@{}l}{\footnotesize Optimizer-state ratio (full\,/\,LoRA): 38$\times$ (bf16) $\to$ \textbf{76$\times$} (fp32-master).}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\subfigure[Where memory goes at batch 4: the transient activation+logits term dwarfs both the model and the optimizer-state gap.]{\includegraphics[width=0.48\textwidth]{figs/fig2_mem_decomposition.png}\label{fig:decomp}}\hfill
+\subfigure[Batch frontier: the optimizer-state gap (dashed) is approximately fixed, while the peak-memory gap (solid) shrinks as batch grows.]{\includegraphics[width=0.48\textwidth]{figs/fig3_batch_frontier.png}\label{fig:frontier}}
+\caption{Two key measured results, shown full text width for readability. The dense
+rank\,$\times$\,seq trade-off panel (Fig.~\ref{fig:tradeoff}) and storage-vs-rank
+(Fig.~\ref{fig:storage}) are in Appendix~A, the feasibility map (Fig.~\ref{fig:feas}) in
+Appendix~B; the full 34-run matrix is in Appendix~B.}
+\end{figure*}
+
+\textbf{Baselines, limitations, and measurement noise.} Baseline = full fine-tuning under
+the identical harness (same precision, optimizer, data, cap); the LoRA-vs-full delta is
+thus methodology-robust. We replicated the headline pair over \textbf{three seeds}
+(Table~\ref{tab:seeds}): the val-loss seed-std is $\le$0.0015, an order of magnitude
+smaller than the LoRA-vs-full gap (0.017), so the gap is small but \emph{seed-stable}---LoRA
+is close to full FT, not equal, and we do not claim equivalence (no equivalence margin was
+pre-registered). Peak memory is bit-identical across seeds (deterministic allocation).
+Limitations: (a) the \emph{main sweep} uses pure-bf16 optimizer state (8\,B/param), so its
+measured optimizer saving is a \emph{lower bound}; Result~8 shows the realistic fp32-master
+recipe (16\,B/param) makes the peak-memory gap $1.71\times$ and the optimizer-state gap
+$76\times$; (b) throughput is A800-absolute and reported only as relative deltas
+(throughput seed-CV is $\le$3\%, Table~\ref{tab:seeds}); (c) 300 steps measures the systems
+cost faithfully but under-trains for downstream behaviour (visible in LoRA's 0\% stop rate,
+Table~\ref{tab:quality}); (d) LR and $\alpha$ were not retuned per rank, which plausibly
+drives the mild loss increase at high rank, and the rank sweep is single-seed; (e) the
+seq-512/batch-4 vs.\ seq-1024/batch-1 configurations differ in tokens/step, so their loss
+comparison is confounded---effective batch and tokens/step were not matched, and we do not
+claim that longer sequences improve quality.
+
+\begin{table}[t]
+\centering\small
+\caption{Seed robustness of the headline comparison (seeds 42/43/44, seq 512, batch 4).
+The quality gap (0.017) is $11\times$ the largest seed-std; peak memory is identical
+across seeds.}
+\label{tab:seeds}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+ & \textbf{Val loss} & \textbf{Tokens/s} & \textbf{Peak GiB} \\
+\midrule
+LoRA $r{=}8$ & $1.5978 \pm 0.0005$ & $14{,}830 \pm 453$ & 8.99 \\
+Full FT      & $1.5808 \pm 0.0015$ & $20{,}798 \pm 169$ & 9.69 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================ 5
+\section{Individual-contribution statement}
+Agreed and signed by both members. \textbf{Keyu Hu}: data pipeline (OASST1 thread
+reconstruction, chat templating, assistant-only masking), analytical memory/storage budget
+and its measured cross-check (Appendix~C), task-quality evaluation, LoRA paper analysis,
+and report \S1--\S2. \textbf{Jianhao Ruan}: training + measurement harness (16\,GiB cap,
+CUDA-event timing, memory decomposition), sweep orchestration and plotting, the
+gradient-checkpointing, serving-latency, and precision-regime extensions, seed-replication
+study, ZeRO paper analysis, and report \S3--\S4. Both members jointly designed the
+experiment matrix, debugged the OOM boundary, and will co-present. Contributions are
+balanced across design, implementation, evaluation, and writing.
+
+\medskip\noindent
+\begin{tabular}{@{}ll@{}}
+/s/ Keyu Hu, & 2026-07-23 (date) \\[2pt]
+/s/ Jianhao Ruan, & 2026-07-23 (date) \\
+\end{tabular}
+
+% ============================================================ 6
+\section{AI-use acknowledgment}
+We used \textbf{Claude Code (Anthropic)} as a coding assistant for boilerplate (argparse
+scaffolding, matplotlib styling) and for debugging two specific issues: the
+transformers-5.x \texttt{apply\_chat\_template} return-type change (prompt: pasted the
+\texttt{TypeError} and asked for the API change) and diagnosing the fp32 logits upcast
+behind the OOM (prompt: pasted the allocator error and asked what allocates
+$B{\times}L{\times}|V|$ floats in a bf16 model). All design decisions (the 16\,GiB-cap
+methodology, the experiment matrix, the fixed-offset hypothesis), all measurements, and
+all prose are our own; we understand and can explain every line of the submitted code. No
+AI-generated text was pasted into this report without rewriting.
+
+\bibliography{main}
+\bibliographystyle{icml2025}
+
+\clearpage
+\appendix
+\onecolumn
+\section{Rank\,$\times$\,sequence trade-off and storage footprint}
+\begin{figure}[h]
+\centering\includegraphics[width=0.9\linewidth]{figs/fig1_rank_tradeoff.png}
+\caption{Rank\,$\times$\,sequence-length trade-off across the four graded axes (peak memory,
+throughput, adapter size, validation loss). Moved here from the body because the four-panel
+composite is unreadable at column width.}
+\label{fig:tradeoff}
+\end{figure}
+
+\begin{figure}[h]
+\centering\includegraphics[width=0.55\linewidth]{figs/fig4_storage.png}
+\caption{Storage footprint vs.\ LoRA rank (log scale): adapters are
+8.4/16.8/33.6/67.2\,MB for $r{=}4/8/16/32$ vs.\ a 942\,MB full checkpoint (decimal MB)---a
+$14$--$112\times$ storage win (56$\times$ at $r{=}8$) that is LoRA's clearest advantage. Run instructions and raw
+per-run metrics are in the artifact (\texttt{results/summary.md}, \texttt{summary.csv}).}
+\label{fig:storage}
+\end{figure}
+
+\section{Full experiment matrix (34 measured runs)}
+
+\begin{figure}[h]
+\centering\includegraphics[width=0.6\linewidth]{figs/fig5_t4_feasibility.png}
+\caption{16\,GiB feasibility map (peak GiB / OOM) across the batch\,$\times$\,sequence grid
+under our cap: both methods OOM once the fp32 logits upcast is added.}
+\label{fig:feas}
+\end{figure}
+
+Every run below is a real execution of \texttt{src/train.py} under the 16\,GiB cap; raw
+JSON in \texttt{results/metrics/}, logs in \texttt{results/logs/}. GC = non-reentrant
+gradient checkpointing. Peak is \texttt{max\_memory\_allocated}; throughput is the median
+over 290 CUDA-event-timed steps.
+
+\begingroup\scriptsize
+\begin{longtable}{@{}llcccc rrr@{}}
+\toprule
+\textbf{tag} & \textbf{method} & \textbf{seq} & \textbf{batch} & \textbf{GC} & \textbf{seed} & \textbf{peak GiB} & \textbf{tok/s} & \textbf{val loss} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{tag} & \textbf{method} & \textbf{seq} & \textbf{batch} & \textbf{GC} & \textbf{seed} & \textbf{peak GiB} & \textbf{tok/s} & \textbf{val loss} \\
+\midrule
+\endhead
+\midrule
+\multicolumn{9}{r@{}}{\footnotesize\emph{continued on next page}} \\
+\endfoot
+\bottomrule
+\endlastfoot
+A\_full\_s1024 & Full FT & 1024 & 4 & -- & 42 & \multicolumn{3}{c}{OOM (tried 2.32\,GiB logits upcast)} \\
+A\_full\_s512 & Full FT & 512 & 4 & -- & 42 & 9.69 & 20,932 & 1.5803 \\
+A\_lora\_r16\_s1024 & LoRA r16 & 1024 & 4 & -- & 42 & \multicolumn{3}{c}{OOM (tried 2.32\,GiB logits upcast)} \\
+A\_lora\_r16\_s512 & LoRA r16 & 512 & 4 & -- & 42 & 9.05 & 15,301 & 1.6045 \\
+A\_lora\_r32\_s1024 & LoRA r32 & 1024 & 4 & -- & 42 & \multicolumn{3}{c}{OOM (tried 2.32\,GiB logits upcast)} \\
+A\_lora\_r32\_s512 & LoRA r32 & 512 & 4 & -- & 42 & 9.17 & 15,434 & 1.6222 \\
+A\_lora\_r4\_s1024 & LoRA r4 & 1024 & 4 & -- & 42 & \multicolumn{3}{c}{OOM (tried 2.32\,GiB logits upcast)} \\
+A\_lora\_r4\_s512 & LoRA r4 & 512 & 4 & -- & 42 & 8.96 & 15,485 & 1.5960 \\
+A\_lora\_r8\_s1024 & LoRA r8 & 1024 & 4 & -- & 42 & \multicolumn{3}{c}{OOM (tried 2.32\,GiB logits upcast)} \\
+A\_lora\_r8\_s512 & LoRA r8 & 512 & 4 & -- & 42 & 8.99 & 15,324 & 1.5984 \\
+B\_full\_s512\_b1 & Full FT & 512 & 1 & -- & 42 & 4.81 & 6,081 & 1.6203 \\
+B\_full\_s512\_b2 & Full FT & 512 & 2 & -- & 42 & 6.25 & 11,909 & 1.5950 \\
+B\_full\_s512\_b4 & Full FT & 512 & 4 & -- & 42 & 9.69 & 20,966 & 1.5801 \\
+B\_lora\_r8\_s512\_b1 & LoRA r8 & 512 & 1 & -- & 42 & 2.99 & 3,938 & 1.6173 \\
+B\_lora\_r8\_s512\_b2 & LoRA r8 & 512 & 2 & -- & 42 & 5.01 & 7,801 & 1.6033 \\
+B\_lora\_r8\_s512\_b4 & LoRA r8 & 512 & 4 & -- & 42 & 8.99 & 15,473 & 1.5986 \\
+C\_full\_s1024\_b8 & Full FT & 1024 & 8 & -- & 42 & \multicolumn{3}{c}{OOM (tried 4.64\,GiB logits upcast)} \\
+C\_full\_s512\_b8 & Full FT & 512 & 8 & -- & 42 & \multicolumn{3}{c}{OOM (tried 2.32\,GiB logits upcast)} \\
+C\_lora\_r8\_s1024\_b8 & LoRA r8 & 1024 & 8 & -- & 42 & \multicolumn{3}{c}{OOM (tried 4.64\,GiB logits upcast)} \\
+C\_lora\_r8\_s512\_b8 & LoRA r8 & 512 & 8 & -- & 42 & \multicolumn{3}{c}{OOM (tried 2.32\,GiB logits upcast)} \\
+D\_full\_s1024\_b1 & Full FT & 1024 & 1 & -- & 42 & 6.28 & 12,332 & 1.5711 \\
+D\_full\_s1024\_b2 & Full FT & 1024 & 2 & -- & 42 & 9.73 & 20,080 & 1.5452 \\
+D\_lora\_r16\_s1024\_b1 & LoRA r16 & 1024 & 1 & -- & 42 & 5.08 & 7,908 & 1.5900 \\
+D\_lora\_r32\_s1024\_b1 & LoRA r32 & 1024 & 1 & -- & 42 & 5.19 & 8,037 & 1.6127 \\
+D\_lora\_r4\_s1024\_b1 & LoRA r4 & 1024 & 1 & -- & 42 & 5.00 & 8,085 & 1.5682 \\
+D\_lora\_r8\_s1024\_b1 & LoRA r8 & 1024 & 1 & -- & 42 & 5.03 & 7,871 & 1.5745 \\
+D\_lora\_r8\_s1024\_b2 & LoRA r8 & 1024 & 2 & -- & 42 & 9.03 & 15,572 & 1.5564 \\
+E\_full\_s1024\_b4\_gc & Full FT & 1024 & 4 & GC & 42 & 11.10 & 20,468 & 1.5309 \\
+E\_lora\_r8\_s1024\_b4\_gc & LoRA r8 & 1024 & 4 & GC & 42 & 9.29 & 14,266 & 1.5494 \\
+E\_lora\_r8\_s512\_b4\_gc & LoRA r8 & 512 & 4 & GC & 42 & 5.14 & 8,495 & 1.5985 \\
+F\_full\_s512\_seed43 & Full FT & 512 & 4 & -- & 43 & 9.69 & 20,609 & 1.5797 \\
+F\_full\_s512\_seed44 & Full FT & 512 & 4 & -- & 44 & 9.69 & 20,854 & 1.5825 \\
+F\_lora\_r8\_s512\_seed43 & LoRA r8 & 512 & 4 & -- & 43 & 8.99 & 14,732 & 1.5974 \\
+F\_lora\_r8\_s512\_seed44 & LoRA r8 & 512 & 4 & -- & 44 & 8.99 & 14,433 & 1.5977 \\
+\end{longtable}
+\endgroup
+\label{tab:allruns}
+
+Precision-regime runs (Result~8, seq 512, batch 4, fp32-master \texttt{--amp bf16}):
+full FT peak 13.79\,GiB (14.73 reserved), 1.8\,GB checkpoint; LoRA r4/r8/r16 peaks
+8.03/8.06/8.13\,GiB. Raw JSON in \texttt{results/metrics/*\_amp\_*.json}.
+
+\section{Analytical budget vs.\ measurement (the cross-check)}
+The back-of-envelope from \S2, checked against what the allocator actually reports
+(\texttt{src/budget.py} $\rightarrow$ \texttt{results/metrics/analytical\_budget.json}):
+
+\begin{center}\small
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+\textbf{Quantity} & \textbf{Analytic} & \textbf{Measured} & \textbf{Note} \\
+\midrule
+bf16 base weights            & 0.92\,GiB  & 0.93--0.94\,GiB & \texttt{model\_mem\_gb} (LoRA adds 24\,MB) \\
+Full-FT AdamW moments (bf16) & 1.84\,GiB  & 1.87\,GiB       & $494\text{M}\times(2{+}2)$\,B; +1.5\% allocator overhead \\
+LoRA r8 AdamW moments        & 0.016\,GiB & 0.049\,GiB      & sample also holds transient adapter grads \\
+Full checkpoint on disk      & 942\,MB    & 942\,MB         & bf16 safetensors, exact (decimal MB) \\
+r8 adapter on disk           & 16.8\,MB   & 16.8\,MB        & PEFT stores adapters in fp32 (4\,B/param), exact \\
+fp32 logits upcast (b4, s1024) & 2.32\,GiB & 2.32\,GiB      & the OOM-triggering allocation, exact \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Two lessons the cross-check teaches: (i) where the analytic model is exact (weights,
+checkpoints, the logits tensor), measurement confirms it to three digits---bytes-per-param
+arithmetic is a reliable feasibility tool; (ii) where it is off (LoRA moments), the gap is
+itself informative: the steady-state sample includes transient adapter gradients, a
+reminder that ``optimizer memory'' is only cleanly defined at a specific point in the step.
+
+\section{Artifact map}
+\texttt{reproduce.sh} (one command, 8 stages) $\cdot$ \texttt{results/summary.\{md,csv\}}
+(all runs) $\cdot$ \texttt{results/seed\_stats.json} (Table~\ref{tab:seeds}) $\cdot$
+\texttt{results/precision\_regime.md} (Result~8) $\cdot$
+\texttt{results/quality/} (task-quality eval + serving latency + transcripts) $\cdot$
+\texttt{MODEL\_CARD.md} (adapter model card after Mitchell et al.~\cite{modelcards}) $\cdot$
+\texttt{make\_archive.sh} (submission archive, datasets excluded).
+
+\end{document}

@@ -1,0 +1,286 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+\usepackage{ctex}
+\usetheme{default}
+\usecolortheme{seahorse}
+% Override seahorse's lavender palette with a navy-blue accent (keeps the clean light layout).
+\definecolor{themeblue}{HTML}{1F4E79}
+\definecolor{themebluelight}{HTML}{D6E4F0}
+\setbeamercolor{structure}{fg=themeblue}
+\setbeamercolor{palette primary}{fg=white,bg=themeblue}
+\setbeamercolor{palette secondary}{fg=white,bg=themeblue}
+\setbeamercolor{palette tertiary}{fg=white,bg=themeblue}
+\setbeamercolor{titlelike}{fg=themeblue,bg=themebluelight}
+\setbeamercolor{frametitle}{fg=themeblue,bg=themebluelight}
+\setbeamercolor{block title}{fg=white,bg=themeblue}
+\setbeamercolor{block body}{bg=themebluelight!40}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}[frame number]
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\definecolor{lora}{HTML}{2166AC}
+\definecolor{full}{HTML}{B2182B}
+\newcommand{\lo}[1]{\textcolor{lora}{\textbf{#1}}}
+\newcommand{\fu}[1]{\textcolor{full}{\textbf{#1}}}
+\setbeamerfont{frametitle}{size=\large,series=\bfseries}
+\setbeamertemplate{itemize items}[circle]
+% 分享/独立放映版本已移除演讲者标记。
+%（谁讲哪几页记录在 presentation-script.zh.md 中。）
+\newcommand{\speaker}[1]{}
+
+\title{\textbf{16\,GB GPU 上的 LoRA 与全量微调对比}}
+\subtitle{在 OpenAssistant OASST1 上微调 Qwen2.5-0.5B —— 显存、存储与吞吐的系统研究}
+\author{胡柯宇 \and 阮建豪}
+\institute{机器学习系统（2026 夏）—— 原型 2.3（LoRA）}
+\date{第 13 讲}
+
+\begin{document}
+
+\begin{frame}\titlepage
+\end{frame}
+
+% ---------------------------------------------------------------- 1 问题
+\begin{frame}{问题与流程}
+\speaker{胡柯宇}
+\textbf{系统层面的问题：}在单块 \textbf{16\,GB T4 级 GPU} 上，相比全量微调，LoRA 能节省多少\emph{显存}和\emph{存储}？以及\emph{秩（rank）}和\emph{序列长度}如何影响峰值显存、吞吐、适配器大小和质量？
+\vspace{4pt}
+\begin{block}{端到端完整链路}
+\centering
+\textbf{OASST1} $\rightarrow$ 重建 8{,}956 条对话线程（仅对助手回复计算损失）\\
+$\rightarrow$ \textbf{Qwen2.5-0.5B} + LoRA / 全量微调 $\rightarrow$ \textbf{测量}峰值显存、tok/s、适配器大小、验证损失
+\end{block}
+\vspace{2pt}
+\begin{itemize}
+\item 我们\emph{模拟}了该上限：将进程硬性限制到 16\,GiB（\texttt{set\_per\_process\_memory\_fraction}）。超出预算 $\Rightarrow$ \textbf{真实 OOM} = “超出 16\,GiB 上限”。
+\end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------- 2 决策
+\begin{frame}{系统层面的决策（塑造了整个设计）}
+\speaker{胡柯宇}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\textbf{1. 自定义 PyTorch 训练循环，而非现成 trainer}\par\smallskip
+{\small 这样才能\emph{干净地}测量峰值显存和每步耗时（CUDA event，排除预热，取 290 步的中位数）。}
+\medskip\par
+\textbf{2. 两种方法使用完全相同的测试框架}\par\smallskip
+{\small 相同的 bf16 + AdamW + 数据 + 16\,GB 上限 $\Rightarrow$ LoRA 与全量之间的差异是\emph{唯一}变量。}
+\column{0.5\textwidth}
+\textbf{3. 每次只改一个旋钮}\par\smallskip
+{\small rank $\in\{4,8,16,32\}$，seq $\in\{512,1024\}$，batch $\in\{1,2,4,8\}$ —— 共 27 次运行，每次一块 GPU。}
+\medskip\par
+\textbf{我们舍弃了什么}\par\smallskip
+{\small 绝对吞吐（这是 A800，不是 T4）—— 所以吞吐只作为 LoRA 与全量的\emph{相对}差值报告，在同一次会话、空闲 GPU 上计时。}
+\end{columns}
+\vspace{6pt}
+\begin{alertblock}{我们要检验的假设}
+LoRA 的持久状态（优化器）节省基本固定，但其峰值显存优势\emph{随激活增大而缩小}。
+\end{alertblock}
+\end{frame}
+
+% ---------------------------------------------------------------- 3 头条结果
+\begin{frame}{头条结果 —— LoRA $r{=}8$ 对比全量微调（seq 512，batch 4）}
+\speaker{胡柯宇}
+\centering
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{指标} & \lo{LoRA $r{=}8$} & \fu{全量微调} & \textbf{LoRA} \\
+\midrule
+可训练参数 & 4.4\,M (0.88\%) & 494\,M & \textbf{少 112$\times$} \\
+优化器状态 (AdamW) & 0.05\,GB & 1.87\,GB & \textbf{$-$1.82\,GB (38$\times$)} \\
+峰值显存 & 8.99\,GB & 9.69\,GB & $-$0.70\,GB \\
+吞吐 & 15.3k tok/s & 20.9k tok/s & $-$27\%（更慢！） \\
+\textbf{存储产物} & \textbf{16.8\,MB} & 0.92\,GB & \textbf{小 56$\times$} \\
+验证损失（从 1.698 起） & 1.598 & 1.580 & 接近但不相等 \\
+\bottomrule
+\end{tabular}
+\vspace{8pt}
+
+\begin{itemize}
+\item \textbf{一个数字：}一个 rank-8 适配器比整份检查点\textbf{小 56$\times$} —— 用 0.92\,GB\,+\,100$\times$17\,MB 就能服务 100 个微调模型，而不是 100$\times$0.92\,GB。
+\item 质量\emph{接近但不相等}：存在一个种子稳定的小幅损失差距，以及明显的行为差异（EOS 0\% 对 54\%）；优势在于显存和存储，\textbf{而非速度}。
+\end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------- 4 固定偏移
+\begin{frame}{为什么峰值显存差距会缩小 —— 节省固定，激活增大}
+\speaker{胡柯宇}
+\begin{columns}[T]
+\column{0.54\textwidth}
+\includegraphics[width=\linewidth]{../results/plots/fig3_batch_frontier.png}
+\column{0.46\textwidth}
+\vspace{6pt}
+\textbf{每根柱把峰值拆成两段：}\emph{固定段}（权重\,+\,优化器，浅色）和 \emph{激活+logits}（深色）。
+\vspace{4pt}
+\begin{itemize}
+\item \textbf{固定段}是 LoRA 赢的地方：相比\fu{全量}\lo{恒定少 1.82\,GiB}，batch 1/2/4 都一样。
+\item \textbf{深色段两种方法完全相同}，且\emph{随 batch 增大}——它主导了峰值。
+\end{itemize}
+\vspace{4pt}
+所以\textbf{峰值}差距不断缩小（1.82$\to$1.24$\to$\textbf{0.70}），尽管节省从未改变：峰值\textbf{受激活主导}，LoRA 只去掉了那个固定项。
+\vspace{6pt}
+全量微调\emph{更快}（右图）：LoRA 增加了适配器矩阵乘法，\emph{同时}仍要对冻结的基座反向传播。
+\end{columns}
+\end{frame}
+
+% ---------------------------------------------------------------- 4b 精度方案
+\begin{frame}{精度方案决定优势大小 —— bf16 对比 fp32-master}
+\speaker{阮建豪}
+我们的头条数字是在\textbf{纯 bf16} 下训练的。但实践者对全量微调实际采用的方案是
+\textbf{fp32-master 混合精度}：fp32 主权重\emph{加上} fp32 的 Adam 一/二阶矩。我们在该方案下重新测量了全量微调。
+\vspace{4pt}
+\begin{columns}[T]
+\column{0.52\textwidth}
+\centering
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{seq512, batch4} & \textbf{bf16} & \fu{fp32-master} \\
+\midrule
+全量微调峰值显存 & 9.69\,GB & \fu{13.79\,GB} \\
+全量对 LoRA 峰值比 & 1.08$\times$ & \fu{1.71$\times$} \\
+优化器状态比 & 38$\times$ & \fu{76$\times$} \\
+\bottomrule
+\end{tabular}
+\column{0.48\textwidth}
+\begin{itemize}
+\item LoRA $r{=}8$ \emph{不变}（适配器的 Adam 状态本就极小）；只有全量微调膨胀。
+\item 固定偏移量大约\textbf{翻倍}（优化器状态差距 38$\times\to$76$\times$）。
+\item 峰值差距从可忽略（1.08$\times$）变为\textbf{决定性的 1.71$\times$}。
+\end{itemize}
+\end{columns}
+\vspace{4pt}
+\begin{alertblock}{核心结论}
+LoRA 的显存优势\textbf{不是单一数字 —— 它取决于精度方案}，并且在实践者实际运行的 fp32-master 方案下要大得多。我们的 bf16 头条数字是一个保守的\emph{下界}。
+\end{alertblock}
+\end{frame}
+
+% ---------------------------------------------------------------- 5 那堵墙
+\begin{frame}{16\,GiB 上限在哪里崩溃 —— 是 15.2 万词表的 logits，而非参数}
+\speaker{阮建豪}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\includegraphics[width=\linewidth,height=0.42\textheight,keepaspectratio]{../results/plots/fig2_mem_decomposition.png}
+\column{0.5\textwidth}
+\includegraphics[width=\linewidth,height=0.42\textheight,keepaspectratio]{../results/plots/fig5_t4_feasibility.png}
+\end{columns}
+\vspace{2pt}
+{\small
+\begin{itemize}
+\item 在 batch 4 时，\textbf{激活值+logits} 项占 LoRA 9.0\,GB 峰值中的 \textbf{8.0\,GB} —— 远超 0.9\,GB 的模型和优化器差距。
+\item \textbf{两种方法在 seq 1024/batch 4 和 seq 512/batch 8 都会 OOM。}原因出在交叉熵：它会把 logits 升到 fp32，单这一份拷贝就有 \textbf{2.32\,GiB}（s1024/b8 时为 4.64\,GiB）。它叠在其它所有显存之上，正是把两种方法都推过上限的那一笔。
+\item 在每个放得下的配置里，LoRA 都比全量低 0.7--1.8\,GB —— 这足以在 batch/序列长度的阶梯上多爬一级，但显存曲线的形状并没有改变。
+\end{itemize}}
+\end{frame}
+
+% ---------------------------------------------------------------- 6 质量
+\begin{frame}{秩扫描 —— 质量在哪里饱和（以及退化）}
+\speaker{阮建豪}
+\begin{columns}[T]
+\column{0.62\textwidth}
+\includegraphics[width=\linewidth]{../results/plots/fig1_rank_tradeoff.png}
+\column{0.38\textwidth}
+\vspace{10pt}
+\begin{itemize}
+\item 适配器大小\textbf{随秩线性增长}（8$\to$67\,MB）。
+\item 峰值显存与 tok/s \textbf{对秩不敏感}。
+\item 验证损失随秩\textbf{单调但轻微地}上升（s512 下 $r{=}4\to32$ 为 1.596$\to$1.622）—— “内在秩”的甜点区在 \textbf{$r{=}4$--$8$}。
+\item 在此规模下，额外容量毫无收益（每个秩未重新调 LR/$\alpha$）。
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% ---------------------------------------------------------------- 6b 扩展
+\begin{frame}{两个把闭环补齐的扩展}
+\speaker{阮建豪}
+\begin{columns}[T]
+\column{0.52\textwidth}
+\textbf{梯度检查点：移开那堵墙}\par\smallskip
+{\small 它在反向传播时重算激活值，从而省下激活显存 —— 也就是 LoRA 唯一省不掉的那一项。}
+\smallskip\par\centering
+{\small\begin{tabular}{@{}lcc@{}}
+\toprule
+seq/batch & 峰值 关$\to$开 & tok/s \\
+\midrule
+\lo{LoRA} s512/b4  & 8.99$\to$\textbf{5.14} & $-45\%$ \\
+\lo{LoRA} s1024/b4 & \textbf{OOM$\to$9.29}  & 放得下 \\
+\fu{全量} s1024/b4 & \textbf{OOM$\to$11.10} & 放得下 \\
+\bottomrule
+\end{tabular}}\par\smallskip
+{\small 单位 GiB。它正好压下激活显存（LoRA 省不掉的那一项），因此原本 OOM 的两格现在都放得下，代价是吞吐下降约 45\%。}
+\column{0.48\textwidth}
+\textbf{服务：合并后再上线}\par\smallskip
+{\small 单流解码，每 token 中位延迟（共 1{,}664 个 token）：}
+\smallskip\par\centering
+{\small\begin{tabular}{@{}lcc@{}}
+\toprule
+变体 & 毫秒/token & $\Delta$ \\
+\midrule
+基座     & 18.0 & --- \\
+未合并   & 38.3 & \textbf{+113\%} \\
+已合并 ($W_0{+}BA$) & 18.1 & \textbf{+0.3\%} \\
+\bottomrule
+\end{tabular}}\par\smallskip
+{\small 适配器不合并时，每 token 延迟几乎翻倍（+113\%）；合并进权重（$W_0{+}BA$）后额外延迟几乎为零 —— 印证了 LoRA 论文“合并后零额外延迟”的结论。}
+\end{columns}
+\vspace{2pt}
+\begin{block}{可靠性}
+{\small 头条那组配置我们用 3 个随机种子各重跑一次：验证损失的波动不超过 0.0015，仅为 LoRA 与全量差距的 1/11，说明这个差距是真实的、不是噪声；峰值显存则在各种子间完全一致。}
+\end{block}
+\end{frame}
+
+% ---------------------------------------------------------------- 7 总结
+\begin{frame}{评估总结与诚实的局限}
+\speaker{阮建豪}
+\textbf{基线} = 在\emph{完全相同}测试框架下的全量微调 $\Rightarrow$ 差值对方法学是稳健的。（任务质量评估 —— OASST1 留出集上的 eos/长度/distinct-2 —— 见备用页。）
+\vspace{4pt}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\textbf{LoRA 在 16\,GiB 上限下带来了什么：}
+{\small
+\begin{itemize}
+\item 产物\textbf{小 56$\times$}（16.8\,MB）
+\item 固定的优化器状态\textbf{$-$1.82\,GB}（38$\times$）
+\item 验证损失接近但不相等（种子稳定的差距）
+\item \emph{合并后}零服务成本
+\item 在 batch/seq 上多爬一级
+\end{itemize}}
+\column{0.5\textwidth}
+\textbf{它\emph{没有}带来什么：}
+{\small
+\begin{itemize}
+\item 不带来训练速度（这里 $-$27\% tok/s）
+\item 不带来激活/logits 显存（真正的墙 —— 那是梯度检查点的事）
+\item 300 步内不带来停止行为（0\% eos）
+\item \emph{未合并}时不带来服务速度（+113\%）
+\end{itemize}}
+\end{columns}
+\vspace{3pt}
+\begin{block}{我们声明的局限}
+{\small bf16 优化器状态（相比 16\,B/参数的 fp32-master，我们的节省是\emph{下界}，那时 LoRA 可省 6.4\,GB）$\cdot$ 300 步衡量的是系统成本，行为训练不足（LoRA 停止率 0\%）$\cdot$ 吞吐是相对 A800 的 $\cdot$ 每个秩未重新调 LR/$\alpha$。}
+\end{block}
+\end{frame}
+
+% ================================================================ 备用
+\appendix
+\begin{frame}{备用：显存构成与 T4 模拟}
+\small
+\textbf{Q1 —— 我们怎么让 A800 表现得像一张 16\,GB 的 T4？}\par
+每次运行开头就一行 \texttt{set\_per\_process\_memory\_fraction(16/80)}，把进程硬限制到 16\,GiB；一旦某次分配超出预算，就会抛出\emph{真实}的 OOM —— 和一张物理 16\,GB 卡撞墙时完全一样。我们如实模拟的是\emph{显存容量}；算力和带宽仍是 A800 的，所以吞吐只以 LoRA 对全量的\emph{相对}差值报告。
+\medskip\par
+\textbf{Q2 —— 显存主要被什么占据，LoRA 能去掉哪些、不能去掉哪些？}\par
+峰值可拆成\emph{固定段}（权重\,+\,优化器状态）和\emph{激活+logits 段}。LoRA 只去掉固定段里的优化器状态（$-$1.82\,GB，与 batch 无关）；它\emph{无法}动激活+logits 段 —— 这一段占 LoRA 9\,GB 峰值中的 8\,GB，并随 batch 和序列长度增大 —— 而这正是梯度检查点要攻击的部分。
+\medskip\par
+\textbf{Q5 —— 第 7 页那块 2.32\,GiB 的 logits 显存是怎么来的？}\par
+交叉熵为了让 softmax 数值稳定，会先把 logits 升到 fp32。logits 张量的形状是 batch\,$\times$\,seq\,$\times$\,15.2 万词表，所以在 b4/s1024 下单这一份 fp32 拷贝就是 $4{\times}1024{\times}151{,}936{\times}4$\,B $=$ 2.32\,GiB —— 它叠在其它所有显存之上，所以把两种方法都推过上限的是它，而不是参数。
+\end{frame}
+
+\begin{frame}{备用：LoRA 为何更慢、且激活显存反而更多}
+\small
+\textbf{Q3 —— LoRA 为什么没能提升吞吐、反而更慢（$-$27\%）？}\par
+LoRA 省的是参数和优化器显存，不是计算量。前向和反向仍要跑完整个冻结的基座 —— LoRA 还得\emph{穿过}它才能回传到适配器 —— 并在此之上多出 $BA$ 那几个矩阵乘。这些适配器矩阵乘的 FLOP 很小，但多了核函数启动开销，所以每步耗时是\emph{增加}的。无论如何，大的基座 GEMM 都占主导，因此没有速度可赚。
+\medskip\par
+\textbf{Q4 —— 为什么 LoRA 的激活显存反而比全量微调更多？}\par
+因为要回传到适配器，必须穿过冻结的基座做反向传播，所以 LoRA 要保留和全量微调\emph{一样多}的基座激活 —— 冻结权重省下的是优化器状态，不是激活。在此之上它还要额外存适配器自己的中间激活（$A$ 与 $BA$ 的输出）。相同的基座计算图 + 多出来的适配器张量 $\Rightarrow$ 它的激活段大约多 1\,GB，这也是为什么固定段省了 1.82\,GB、峰值却只低 0.7\,GB。
+\end{frame}
+
+\end{document}

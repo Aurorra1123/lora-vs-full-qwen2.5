@@ -1,0 +1,58 @@
+{
+  "model": "Qwen2.5-0.5B",
+  "n_total_params": 498431872,
+  "n_trainable_full": 494032768,
+  "full_ft": {
+    "pure_bf16_gb": 3.681,
+    "fp32_master_gb": 7.362,
+    "note": "persistent weights+grad+optimizer only; add activations at run time"
+  },
+  "lora": {
+    "r4": {
+      "trainable_params": 2199552,
+      "trainable_pct": 0.4413,
+      "base_frozen_gb": 0.92,
+      "adapter_state_gb": 0.0164,
+      "persistent_gb": 0.937,
+      "vs_full_bf16_saving_gb": 2.744,
+      "vs_full_fp32master_saving_gb": 6.425
+    },
+    "r8": {
+      "trainable_params": 4399104,
+      "trainable_pct": 0.8826,
+      "base_frozen_gb": 0.92,
+      "adapter_state_gb": 0.0328,
+      "persistent_gb": 0.953,
+      "vs_full_bf16_saving_gb": 2.728,
+      "vs_full_fp32master_saving_gb": 6.409
+    },
+    "r16": {
+      "trainable_params": 8798208,
+      "trainable_pct": 1.7652,
+      "base_frozen_gb": 0.92,
+      "adapter_state_gb": 0.0656,
+      "persistent_gb": 0.986,
+      "vs_full_bf16_saving_gb": 2.695,
+      "vs_full_fp32master_saving_gb": 6.376
+    },
+    "r32": {
+      "trainable_params": 17596416,
+      "trainable_pct": 3.5304,
+      "base_frozen_gb": 0.92,
+      "adapter_state_gb": 0.1311,
+      "persistent_gb": 1.051,
+      "vs_full_bf16_saving_gb": 2.63,
+      "vs_full_fp32master_saving_gb": 6.31
+    }
+  },
+  "storage_calc": {
+    "full_checkpoint_gb": 0.928,
+    "adapter_gb_by_rank": {
+      "r4": 0.0041,
+      "r8": 0.0082,
+      "r16": 0.0164,
+      "r32": 0.0328
+    }
+  },
+  "t4_sizing": "0.5B params: bf16 weights 0.5B*2B~=1.0GB. Full FT persistent state 0.5B*8B~=3.9GB (pure-bf16) or ~7.9GB (fp32-master). LoRA r8 persistent ~1.0GB base + ~34MB adapter. Both fit 16GB T4 at seq512; the binding constraint is the 152k-vocab logits activation, not parameters."
+}

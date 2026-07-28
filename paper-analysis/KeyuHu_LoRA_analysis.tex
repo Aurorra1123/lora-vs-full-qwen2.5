@@ -1,0 +1,40 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{fontspec}
+\usepackage[warnings-off={mathtools-colon,mathtools-overbracket}]{unicode-math}
+\setmainfont{Latin Modern Roman}
+\setmathfont{Latin Modern Math}
+\usepackage{newunicodechar}
+\newunicodechar{×}{\ensuremath{\times}}
+\newunicodechar{≪}{\ensuremath{\ll}}
+\newunicodechar{≈}{\ensuremath{\approx}}
+\newunicodechar{→}{\ensuremath{\rightarrow}}
+\newunicodechar{∈}{\ensuremath{\in}}
+\newunicodechar{ℝ}{\ensuremath{\mathbb{R}}}
+\newunicodechar{Δ}{\ensuremath{\Delta}}
+\newunicodechar{Ψ}{\ensuremath{\Psi}}
+\newunicodechar{₀}{\textsubscript{0}}
+\newunicodechar{₁}{\textsubscript{1}}
+\newunicodechar{₂}{\textsubscript{2}}
+\newunicodechar{ℓ}{\ensuremath{\ell}}
+\usepackage[hidelinks]{hyperref}
+\setlength{\parskip}{5pt}\setlength{\parindent}{0pt}
+\begin{document}
+\begin{center}\Large\bfseries LoRA: Low-Rank Adaptation of Large Language Models --- Individual Analysis (Keyu Hu)\end{center}\vspace{2pt}
+
+{\small\itshape Paper: Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, Weizhu Chen, "LoRA: Low-Rank Adaptation of Large Language Models," ICLR 2022 (ref [16], suggested lecture L10).}\par\vspace{4pt}
+
+\textbf{1. The systems contribution}
+
+Hu et al. attack a deployment problem: full fine-tuning updates every weight of a pretrained model, so each downstream task needs its own copy of all parameters, which is prohibitive at GPT-3 scale (175B). Their systems insight is that the \emph{change} a task induces, the weight delta ΔW, has low "intrinsic rank." Rather than learning a full-rank ΔW (a d×k matrix), they factor the update as ΔW = BA with B of shape d×r, A of shape r×k, and rank r much smaller than d, giving the forward pass h = W₀·x + BA·x. The pretrained W₀ is frozen; only A and B are trained. This is the crux of the paper: freezing W₀ means it produces no gradients and, crucially, no optimizer state, so AdamW's two moment buffers are allocated only for the tiny r-rank factors. They report matching full fine-tuning quality with up to \textasciitilde{}10,000× fewer trainable parameters on GPT-3, and---because BA can be folded into W₀ at deployment (W₀ + BA)---LoRA adds \emph{zero} inference latency once merged, unlike adapter layers that insert extra sequential compute. Their evaluation spans RoBERTa/DeBERTa on GLUE (their largest results table), GPT-2 (E2E NLG) and GPT-3 175B (WikiSQL, MNLI, SAMSum), showing LoRA matches or beats full fine-tuning, prefix-tuning, and adapters at equal or lower parameter budgets. Notably, what they \emph{measure} is trainable-parameter count, task quality, and the optimizer/checkpoint VRAM that scales with those parameters (e.g., the \textasciitilde{}2/3 reduction in GPU memory during training on GPT-3, from 1.2 TB to 350 GB), plus a rank ablation arguing r as low as 1--4 suffices.
+
+\textbf{2. Connection to course concepts and our project}
+
+The paper sits squarely on the \emph{adaptation cost spectrum} from L10: full fine-tuning at one end, frozen-base parameter-efficient methods at the other. Its central win is \emph{optimizer memory}, a distinct tier of the memory hierarchy from weights and activations. Our project confirms this precisely. Fine-tuning Qwen2.5-0.5B on OASST1, LoRA r=8 trains 4.4M params (0.88\%) vs 494M, and the on-GPU AdamW moment state drops from 1.87 GB to 0.05 GB---a fixed \textasciitilde{}1.8 GB (38×) saving that matches the paper's mechanism exactly. Storage tells the same story: our 16.8 MB adapter vs a 0.92 GB full checkpoint (56× smaller), and the adapter grows \emph{linearly} in rank (r4=8.4 MB, r8=16.8 MB, r16=33.6 MB, r32=67.2 MB), the direct artifact of ΔW = BA scaling as r(d+k). The intrinsic-rank hypothesis also survives our quality test: validation loss is best at r=4--8 and rises only mildly with rank (1.596→1.622 for r=4→32 at seq 512; base 1.698 → LoRA r8 1.598 vs full 1.580), so extra rank buys essentially nothing---consistent with their claim that the task update lives in a low-dimensional subspace (our LR and α=2r were not retuned per rank, a caveat we state).
+
+\textbf{3. Critical analysis and a next question}
+
+The paper's headline framing---parameter count and optimizer VRAM---was calibrated to the 175B regime, and applying it uncritically to a 16 GB T4 is misleading. Their evaluation never measured \emph{peak} training memory at small scale, and that is where our T4 emulation (hard-capping the process to 16 GB) exposes an aged limitation. At seq 512, batch 4, our LoRA peak is 8.99 GB vs 9.69 GB for full FT---only 0.7 GB apart---because peak is dominated by activations and the 151,936-vocab output-logits tensor (the fp32 upcast inside cross-entropy tries to allocate 2.32 GiB for logits alone at seq1024/batch4, OOMing \emph{both} methods). LoRA's saving is a fixed offset on persistent optimizer state; it does nothing for activation- or logits-bound peaks. So its memory advantage is regime-dependent: huge in the memory-light corner (batch 1, seq 512: 3.0 GB vs 4.8 GB, and 38× less optimizer state) and modest exactly when you are fighting an OOM at larger batch. A second under-measured cost is throughput: the paper stresses no \emph{inference} latency but is quiet on training speed. We tested both sides: their deployment claim survives our measurement (merged adapter: +0.3\% decode latency vs base --- but \emph{unmerged}, the default PEFT serving path, costs +113\%), while training is \textasciitilde{}27\% \emph{slower} (15.3k vs 20.9k tok/s), because LoRA still backprops through the frozen base and adds adapter matmuls, and at 0.5B the base is too small for the trainable-param reduction to pay off in compute.
+
+A falsifiable next question I would pursue with their codebase: \emph{Does the intrinsic-rank hypothesis hold under a fixed peak-memory budget rather than a fixed parameter budget?} Their \texttt{loralib} lets me apply LoRA to different weight subsets (they favor W\_q, W\_v). I would hold peak memory constant at the T4 cap and trade rank against which projections are adapted---e.g., r=2 on all four attention projections vs r=8 on q,v only---predicting that if intrinsic rank is truly the governing variable, matched \emph{total} rank should yield matched validation loss regardless of placement. If instead placement dominates at equal rank, the "rank" story is incomplete and should be reframed as a subspace-selection problem. Pairing this with gradient-checkpointing and a chunked cross-entropy to shrink the logits peak would test whether LoRA's memory win becomes decisive precisely where their paper never looked: the small-model, tight-VRAM corner our project lives in.
+\end{document}

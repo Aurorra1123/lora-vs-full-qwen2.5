@@ -1,0 +1,38 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{fontspec}
+\usepackage[warnings-off={mathtools-colon,mathtools-overbracket}]{unicode-math}
+\setmainfont{Latin Modern Roman}
+\setmathfont{Latin Modern Math}
+\usepackage{newunicodechar}
+\newunicodechar{×}{\ensuremath{\times}}
+\newunicodechar{≪}{\ensuremath{\ll}}
+\newunicodechar{≈}{\ensuremath{\approx}}
+\newunicodechar{→}{\ensuremath{\rightarrow}}
+\newunicodechar{∈}{\ensuremath{\in}}
+\newunicodechar{ℝ}{\ensuremath{\mathbb{R}}}
+\newunicodechar{Δ}{\ensuremath{\Delta}}
+\newunicodechar{Ψ}{\ensuremath{\Psi}}
+\newunicodechar{₀}{\textsubscript{0}}
+\newunicodechar{₁}{\textsubscript{1}}
+\newunicodechar{₂}{\textsubscript{2}}
+\newunicodechar{ℓ}{\ensuremath{\ell}}
+\usepackage[hidelinks]{hyperref}
+\setlength{\parskip}{5pt}\setlength{\parindent}{0pt}
+\begin{document}
+\begin{center}\Large\bfseries ZeRO: Partitioning the Redundancy Out of Data-Parallel Training --- Individual Analysis (Jianhao Ruan)\end{center}\vspace{2pt}
+
+{\small\itshape Paper: Samyam Rajbhandari, Jeff Rasley, Olatunji Ruwase, Yuxiong He, "ZeRO: Memory Optimizations Toward Training Trillion Parameter Models," SC 2020 (ref [12], suggested lectures L7/L10).}\par\vspace{4pt}
+
+\textbf{1. The systems contribution.} Data parallelism is the default way to scale training, but it is memory-wasteful: each of the N\_d data-parallel ranks stores a \emph{complete} replica of the model's parameters, gradients, and optimizer states, differing only in the minibatch shard it processes. ZeRO's (Zero Redundancy Optimizer) insight is that these replicas are pure redundancy --- the states are needed collectively, not on every device --- so it partitions them across ranks, each owning 1/N\_d of the state, and uses collective communication to gather the pieces on demand.
+
+The payoff is clearest in the "bytes per parameter" framing from lecture. Mixed-precision Adam needs, per parameter: 2 B fp16 weights + 2 B fp16 gradients + a 12-B fp32 trio (4-B master weight copy, 4-B momentum, 4-B variance) = 16 B. The 12 fp32 optimizer bytes dominate --- three-quarters of the footprint --- which is exactly why ZeRO attacks them first. Stage 1 (P\_os) partitions optimizer states: 4 B replicated + 12/N\_d, roughly 4x reduction. Stage 2 (P\_os+g) also partitions gradients: 2 + (2+12)/N\_d, \textasciitilde{}8x. Stage 3 (P\_os+g+p) partitions parameters too: 16/N\_d, linear in device count. Critically, stages 1 and 2 achieve this with the \emph{same} communication volume as vanilla DP (reduce-scatter + all-gather = 2Ψ, matching DP's all-reduce); only stage 3 raises it, by \textasciitilde{}1.5x, trading modest extra communication for arbitrarily small per-device memory. The authors implemented ZeRO-DP plus ZeRO-R (which partitions activation checkpoints, uses constant-size buffers, and defragments memory) and evaluated on 400 V100s: they trained models up to 170B parameters --- \textasciitilde{}8x larger than Megatron-LM's tensor model parallelism could fit --- sustained \textasciitilde{}15 PetaFLOPS (\textasciitilde{}30\% of peak), showed superlinear throughput scaling (freed memory permits larger batches), and trained the 17B Turing-NLG. Stages 1/2 alone reached 100B params with no model-parallel code changes.
+
+\textbf{2. Connection to course concepts and our project.} ZeRO is fundamentally about the memory hierarchy and the optimizer-memory line item we studied. Our project measured the exact quantity it targets: on Qwen2.5-0.5B, full fine-tuning's AdamW moment state on the GPU is 1.87 GB versus LoRA's 0.05 GB (38x), and the analytical fp32-master budget for full FT is 7.4 GB (16 B/param) --- precisely the recipe ZeRO assumes. This places ZeRO and LoRA on the \emph{adaptation-cost spectrum} as two answers to one problem. ZeRO shrinks per-device optimizer memory by partitioning it across N\_d devices (divide by hardware); LoRA shrinks it by making only a low-rank adapter trainable (divide by trainable-param count --- 4.4M vs 494M, 112x fewer, a fixed \textasciitilde{}1.8 GB saving and a 16.8 MB adapter vs a 0.92 GB checkpoint). They compose rather than compete.
+
+The regimes, however, diverge. ZeRO's win rides on collective comms over fast interconnect across hundreds of GPUs; ours is a single 16 GB T4-class device where N\_d = 1 and ZeRO-DP partitions nothing. More decisively, at our scale the binding constraint is not optimizer state but \emph{activations} --- specifically the 151,936-vocab output logits upcast to fp32 inside cross-entropy. Our seq1024/batch4 OOM tried to allocate 2.32 GiB for the fp32 logits upcast alone (4.64 GiB at batch 8), and full-vs-LoRA peak differs by only 0.7 GB (9.69 vs 8.99 GB) because both pay the identical activation bill. Since ZeRO stages 1/2 leave activations untouched, its win would be muted for us; only ZeRO-R's activation partitioning would help, and only with multiple devices.
+
+\textbf{3. Critical analysis and a next question.} Several assumptions have aged. First, the entire value proposition presumes the model \emph{cannot} fit one device and that hundreds of them sit on fast interconnect; for our 0.5B slice on one GPU the premise evaporates. Second, the communication analysis assumes NVLink/InfiniBand bandwidth generous enough that reduce-scatter/all-gather hide under compute --- the paper evaluates in the bandwidth-rich DGX-2 regime, and on commodity or cloud interconnects stage 3's 1.5x volume and all-gather latency can dominate for smaller models. Third, and most relevant to us, stages 1/2 explicitly do not address activation memory, the actual ceiling for our vocab-heavy small model; the authors implicitly concede this by bolting on ZeRO-R and, later, ZeRO-Offload/Infinity --- evidence that the SC20 paper solved only part of the memory picture.
+
+A falsifiable next question: \emph{does ZeRO-DP stage 2 provide any net benefit below the model-size/interconnect threshold where activations dominate?} Using the authors' DeepSpeed codebase, I would fine-tune Qwen2.5-0.5B with stage 2 across 2--8 GPUs and measure per-device peak memory and tokens/sec against single-GPU LoRA. My hypothesis: because our multi-GiB logits activation is un-partitioned by stage 2 and all-gather overhead is fixed, stage-2 peak memory will not fall below the activation floor and throughput will drop --- LoRA wins in the small-model regime. This is falsifiable: if stage-2 per-device peak drops below \textasciitilde{}5 GB \emph{and} throughput holds, my claim is wrong, and partitioning would beat low-rank shrinking even at 0.5B scale.
+\end{document}

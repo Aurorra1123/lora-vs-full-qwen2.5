@@ -1,0 +1,5 @@
+# sha256 checksums of the pinned assets (resolved through the assets/ symlink).
+# Verified by download_assets.py:verify_checksums() (warn-only, non-fatal).
+88c142557820ccad55bb59756bfcfcf891de9cc6202816bd346445188a0ed342  assets/Qwen2.5-0.5B/model.safetensors
+bbfadf5ed1278ba2208c837fdcad865adf65f5df55d80abadab2745db13fcb5e  assets/oasst1/train.parquet
+24002597bb13a7edd42d92f773762f25e285f72c31a70449393d0ded1dc7b416  assets/oasst1/validation.parquet
